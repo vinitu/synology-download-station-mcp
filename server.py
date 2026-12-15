@@ -24,7 +24,7 @@ def destination(client, path):
         raise ValueError('destination must be a share-relative path')
     current = client.call('SYNO.DownloadStation2.Settings.Location', 'get', 1)
     if not current.get('default_destination'):
-        client.call('SYNO.DownloadStation2.Settings.Location', 'set', 1, {'default_destination':path.split('/')[0]})
+        raise DSMError('Download Station has no default destination; configure it in DSM before creating tasks')
 
 
 @mcp.tool()

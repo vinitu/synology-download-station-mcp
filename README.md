@@ -21,3 +21,5 @@ python -m unittest discover -s tests -v
 ## Limitations
 
 The server is an independent project. DSM APIs and permissions vary by version. The tools do not enforce approvals; clients must control who can call them. The destination must already exist and the DSM account needs access to it.
+
+Creating a task requires a default Download Station destination configured in DSM. The server never changes that setting automatically.

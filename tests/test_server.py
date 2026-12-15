@@ -24,6 +24,17 @@ class DownloadStationTests(unittest.TestCase):
             self.assertEqual(kwargs['file'],('example.torrent',b'data','torrent'))
             self.assertEqual(kwargs['path'],'/webapi/entry.cgi/SYNO.DownloadStation2.Task')
 
+    def test_missing_default_destination_does_not_change_settings_or_create_task(self):
+        class NoDefault(FakeClient):
+            def call(self,api,method,version,params=None,**kwargs):
+                self.calls.append((api,method,version,params,kwargs))
+                return {}
+        with patch.object(server,'Client',NoDefault):
+            with self.assertRaisesRegex(server.DSMError, 'no default destination'):
+                server.create_download('https://example.com/archive.zip','downloads/files')
+            self.assertEqual([(call[0],call[1]) for call in FakeClient.last.calls],
+                             [('SYNO.DownloadStation2.Settings.Location','get')])
+
     def test_edit_destination(self):
         with patch.object(server,'Client',FakeClient):
             server.edit_download('dbid_1','downloads/Movies/sort')
