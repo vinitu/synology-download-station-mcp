@@ -1,9 +1,15 @@
 """MCP tools for Synology Download Station."""
 import base64
+import asyncio
 import json
+import os
+import re
+from datetime import timedelta
 import urllib.parse
 import urllib.request
 from mcp.server.fastmcp import FastMCP
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 from client import Client, DSMError
 from server_common import run
 
@@ -74,6 +80,54 @@ def create_torrent_url(torrent_url: str, destination_path: str) -> dict:
     if not data or len(data) > 8 * 1024 * 1024 or not data.startswith(b'd'):
         raise ValueError('URL did not return a valid-size torrent file')
     return create_torrent('download.torrent', base64.b64encode(data).decode('ascii'), destination_path)
+
+
+async def fetch_torrent_release(provider: str, release_id: str) -> dict:
+    """Fetch from the configured Torrents MCP without returning bytes to the model."""
+    url = os.environ.get('TORRENTS_MCP_URL', 'http://torrents-mcp.ai.svc.cluster.local:8000/mcp')
+    token = os.environ.get('TORRENTS_MCP_TOKEN', '')
+    if not token:
+        raise RuntimeError('Torrents MCP authentication is not configured')
+    try:
+        async with streamablehttp_client(url, headers={'Authorization': 'Bearer ' + token}, timeout=180) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool('get_torrent_release', {'provider': provider, 'release_id': release_id}, read_timeout_seconds=timedelta(seconds=180))
+        if result.isError or len(result.content) != 1:
+            raise RuntimeError('Torrents MCP could not retrieve the release')
+        data = json.loads(result.content[0].text)
+    except Exception as exc:
+        raise RuntimeError('Torrents MCP could not retrieve the release') from exc
+    if not isinstance(data, dict) or data.get('provider') != provider or data.get('type') != 'torrent':
+        raise ValueError('Selected provider did not return a torrent file; no task was created')
+    return data
+
+
+@mcp.tool()
+async def create_torrent_from_release(provider: str, release_id: str, destination_path: str) -> dict:
+    """Retrieve a specific torrent from Torrents MCP and upload it to Download Station.
+
+    Only call for a user-requested release after checking destination, capacity and duplicates.
+    Does not switch providers or fall back to magnets. A timeout may leave an unknown outcome;
+    inspect the queue before retrying.
+    """
+    if not re.fullmatch(r'[a-z][a-z0-9_]{0,40}', provider) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', release_id):
+        raise ValueError('Invalid provider or release_id')
+    if (not destination_path or destination_path.startswith('/') or '\\' in destination_path
+            or any(part in ('', '.', '..') for part in destination_path.split('/'))):
+        raise ValueError('destination must be a share-relative path')
+    data = await fetch_torrent_release(provider, release_id)
+    if not isinstance(data, dict) or data.get('provider') != provider or data.get('type') != 'torrent':
+        raise ValueError('Selected provider did not return a torrent file; no task was created')
+    try:
+        content = base64.b64decode(data.get('content_base64', ''), validate=True)
+    except Exception as exc:
+        raise ValueError('Provider returned invalid torrent data') from exc
+    if not content.startswith(b'd') or len(content) > 8 * 1024 * 1024:
+        raise ValueError('Provider returned invalid torrent data')
+    filename = f'{provider}-{release_id}.torrent'
+    result = await asyncio.to_thread(create_torrent, filename, data['content_base64'], destination_path)
+    return {'provider': provider, 'release_id': release_id, 'result': result}
 
 
 @mcp.tool()
