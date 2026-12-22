@@ -6,10 +6,9 @@ import unittest
 import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
-import httpx
+import httpx2
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import server
-from server_common import Authentication
 
 class Response:
  def __init__(self,body): self.body=body
@@ -33,11 +32,11 @@ class TestRoundTrip(unittest.IsolatedAsyncioTestCase):
    elif method in ('pause','resume','edit','delete'): result=[{'id':'dbid_1','error':0}]
    else: result={'tasks':[{'id':'dbid_1'}]}
    return Response(json.dumps({'success':True,'data':result}).encode())
-  app=importlib.reload(server).mcp.streamable_http_app(); app.add_middleware(Authentication)
+  app=importlib.reload(server).server.app(server.tokens)
   env={'MCP_BEARER_TOKEN':'test','SYNOLOGY_BASE_URL':'https://example.invalid','SYNOLOGY_USERNAME':'test','SYNOLOGY_PASSWORD':'secret'}
   async with app.router.lifespan_context(app):
    with patch.dict(os.environ,env),patch('urllib.request.urlopen',side_effect=fake_open):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://testserver') as http:
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app),base_url='http://testserver') as http:
      hdr={'authorization':'Bearer test','accept':'application/json, text/event-stream'}
      calls=[('list_downloads',{}),('get_download',{'task_id':'dbid_1'}),('create_download',{'uri':'https://example.com/a.zip','destination_path':'downloads/other'}),('create_torrent',{'filename':'file.torrent','content_base64':'ZHRvcnJlbnQ=','destination_path':'downloads/Movies/sort'}),('edit_download',{'task_id':'dbid_1','destination_path':'downloads/other'}),('pause_download',{'task_id':'dbid_1'}),('resume_download',{'task_id':'dbid_1'}),('delete_download',{'task_id':'dbid_1'})]
      for i,(name,args) in enumerate(calls):

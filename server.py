@@ -4,16 +4,16 @@ import asyncio
 import json
 import os
 import re
-from datetime import timedelta
-import urllib.parse
-import urllib.request
-from mcp.server.fastmcp import FastMCP
+import httpx2
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 from client import Client, DSMError
-from server_common import run
+from mcp_runtime import Server, env_tokens, serve
+from public_fetch import fetch_public
 
-mcp = FastMCP('synology-download-station', host='0.0.0.0', stateless_http=True, json_response=True)
+server = Server('synology-download-station')
+tokens = env_tokens('MCP_BEARER_TOKEN')
+MAX_TORRENT = 8 * 1024 * 1024
 
 
 def legacy(client, method, params):
@@ -25,37 +25,43 @@ def legacy(client, method, params):
     return {'tasks':result} if isinstance(result, list) else result
 
 
-def destination(client, path):
-    if not path or path.startswith('/'):
+def valid_destination(path):
+    if (not isinstance(path, str) or not path or path.startswith('/') or '\\' in path
+            or any(part in ('', '.', '..') for part in path.split('/'))):
         raise ValueError('destination must be a share-relative path')
+
+
+def destination(client, path):
+    valid_destination(path)
     current = client.call('SYNO.DownloadStation2.Settings.Location', 'get', 1)
     if not current.get('default_destination'):
         raise DSMError('Download Station has no default destination; configure it in DSM before creating tasks')
 
 
-@mcp.tool()
+@server.tool(read=True)
 def list_downloads(offset: int = 0, limit: int = 100) -> dict:
     """List Download Station tasks, status, progress and transfer statistics."""
     with Client('DownloadStation') as client:
         return legacy(client, 'list', {'offset':offset,'limit':limit,'additional':'detail,transfer'})
 
 
-@mcp.tool()
+@server.tool(read=True)
 def get_download(task_id: str) -> dict:
     """Get details and status for a download task."""
     with Client('DownloadStation') as client:
         return legacy(client, 'getinfo', {'id':task_id,'additional':'detail,transfer,file,tracker'})
 
 
-@mcp.tool()
+@server.tool()
 def create_download(uri: str, destination_path: str) -> dict:
     """Add an HTTP or FTP download with an explicit share-relative destination."""
+    valid_destination(destination_path)
     with Client('DownloadStation') as client:
         destination(client, destination_path)
         return legacy(client, 'create', {'uri':uri,'destination':destination_path})
 
 
-@mcp.tool()
+@server.tool()
 def create_torrent(filename: str, content_base64: str, destination_path: str) -> dict:
     """Upload base64 encoded .torrent content and start it in the chosen destination."""
     if not filename.lower().endswith('.torrent') or '/' in filename:
@@ -68,16 +74,12 @@ def create_torrent(filename: str, content_base64: str, destination_path: str) ->
         return client.call('SYNO.DownloadStation2.Task', 'create', 2, {'type':'"file"','file':'["torrent"]','destination':json.dumps(destination_path),'create_list':'false','size':str(len(content))}, path='/webapi/entry.cgi/SYNO.DownloadStation2.Task',file=(filename,content,'torrent'))
 
 
-@mcp.tool()
+@server.tool()
 def create_torrent_url(torrent_url: str, destination_path: str) -> dict:
-    """Fetch a direct .torrent URL, then upload the torrent bytes to Download Station."""
-    parsed = urllib.parse.urlsplit(torrent_url)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-        raise ValueError('torrent_url must be an HTTP or HTTPS URL')
-    request = urllib.request.Request(torrent_url, headers={'User-Agent':'synology-download-station-mcp/1.0'})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        data = response.read(8 * 1024 * 1024 + 1)
-    if not data or len(data) > 8 * 1024 * 1024 or not data.startswith(b'd'):
+    """Fetch a direct .torrent URL from a public site, then upload the torrent to Download Station. Private and cluster addresses are refused."""
+    valid_destination(destination_path)
+    data = fetch_public(torrent_url, MAX_TORRENT)
+    if not data.startswith(b'd'):
         raise ValueError('URL did not return a valid-size torrent file')
     return create_torrent('download.torrent', base64.b64encode(data).decode('ascii'), destination_path)
 
@@ -89,11 +91,12 @@ async def fetch_torrent_release(provider: str, release_id: str) -> dict:
     if not token:
         raise RuntimeError('Torrents MCP authentication is not configured')
     try:
-        async with streamablehttp_client(url, headers={'Authorization': 'Bearer ' + token}, timeout=180) as (read, write, _):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                result = await session.call_tool('get_torrent_release', {'provider': provider, 'release_id': release_id}, read_timeout_seconds=timedelta(seconds=180))
-        if result.isError or len(result.content) != 1:
+        async with httpx2.AsyncClient(headers={'Authorization': 'Bearer ' + token}, timeout=180) as http:
+            async with streamable_http_client(url, http_client=http) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool('get_torrent_release', {'provider': provider, 'release_id': release_id}, read_timeout_seconds=180)
+        if result.is_error or len(result.content) != 1:
             raise RuntimeError('Torrents MCP could not retrieve the release')
         data = json.loads(result.content[0].text)
     except Exception as exc:
@@ -103,7 +106,7 @@ async def fetch_torrent_release(provider: str, release_id: str) -> dict:
     return data
 
 
-@mcp.tool()
+@server.tool()
 async def create_torrent_from_release(provider: str, release_id: str, destination_path: str) -> dict:
     """Retrieve a specific torrent from Torrents MCP and upload it to Download Station.
 
@@ -113,9 +116,7 @@ async def create_torrent_from_release(provider: str, release_id: str, destinatio
     """
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,40}', provider) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', release_id):
         raise ValueError('Invalid provider or release_id')
-    if (not destination_path or destination_path.startswith('/') or '\\' in destination_path
-            or any(part in ('', '.', '..') for part in destination_path.split('/'))):
-        raise ValueError('destination must be a share-relative path')
+    valid_destination(destination_path)
     data = await fetch_torrent_release(provider, release_id)
     if not isinstance(data, dict) or data.get('provider') != provider or data.get('type') != 'torrent':
         raise ValueError('Selected provider did not return a torrent file; no task was created')
@@ -130,28 +131,29 @@ async def create_torrent_from_release(provider: str, release_id: str, destinatio
     return {'provider': provider, 'release_id': release_id, 'result': result}
 
 
-@mcp.tool()
+@server.tool(idempotent=True)
 def edit_download(task_id: str, destination_path: str) -> dict:
     """Change a download task's destination to an existing share-relative folder."""
+    valid_destination(destination_path)
     with Client('DownloadStation') as client:
         return legacy(client, 'edit', {'id':task_id,'destination':destination_path})
 
 
-@mcp.tool()
+@server.tool(idempotent=True)
 def pause_download(task_id: str) -> dict:
     """Pause one download task."""
     with Client('DownloadStation') as client:
         return legacy(client, 'pause', {'id':task_id})
 
 
-@mcp.tool()
+@server.tool(idempotent=True)
 def resume_download(task_id: str) -> dict:
     """Resume one download task."""
     with Client('DownloadStation') as client:
         return legacy(client, 'resume', {'id':task_id})
 
 
-@mcp.tool()
+@server.tool(destructive=True)
 def delete_download(task_id: str, force_complete: bool = False) -> dict:
     """Delete one Download Station task; force_complete moves incomplete data."""
     with Client('DownloadStation') as client:
@@ -159,4 +161,4 @@ def delete_download(task_id: str, force_complete: bool = False) -> dict:
 
 
 if __name__ == '__main__':
-    run(mcp)
+    serve(server.app(tokens), tokens)
