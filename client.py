@@ -1,4 +1,10 @@
-"""Small DSM API client. Never logs credentials or session identifiers."""
+"""Small DSM API client. Never logs credentials or session identifiers.
+
+Identical in synology-file-station-mcp and synology-download-station-mcp.
+"""
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import ssl
@@ -7,9 +13,62 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from mcp_runtime import METRICS
+
 
 class DSMError(RuntimeError):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+# Codes shared by every DSM API, then the ones of each API family.
+MEANINGS = {
+    '': {100: 'unknown error', 101: 'invalid parameter', 102: 'the API does not exist', 103: 'the method does not exist',
+         104: 'this API version is not supported', 105: 'the account has no permission', 106: 'the session timed out',
+         107: 'the session was interrupted by another login', 119: 'the session is not valid'},
+    'SYNO.API.Auth': {400: 'wrong account or password', 401: 'the account is disabled', 402: 'permission denied',
+                      403: 'a two-factor code is required', 407: 'this address is blocked by DSM'},
+    'SYNO.FileStation': {400: 'invalid parameter of a file operation', 401: 'unknown error of a file operation', 402: 'the system is too busy',
+                         407: 'the operation is not permitted', 408: 'no such file or folder', 409: 'unsupported file system',
+                         411: 'read-only file system', 412: 'the file name is too long', 414: 'the file already exists',
+                         415: 'the disk quota is exceeded', 416: 'no space left on the volume', 418: 'illegal name or path',
+                         419: 'illegal file name', 599: 'no such background task', 1100: 'the folder could not be created',
+                         1200: 'the item could not be renamed', 1805: 'the file exists and overwrite was not requested'},
+    'SYNO.DownloadStation': {400: 'the file upload failed', 401: 'the maximum number of tasks is reached', 402: 'the destination is denied',
+                             403: 'the destination does not exist', 404: 'no such task', 405: 'invalid task action',
+                             406: 'no default destination', 407: 'setting the destination failed', 408: 'the file does not exist'},
+}
+
+
+def dsm_error(result, api=''):
+    code = (result.get('error') or {}).get('code', 'unknown')
+    family = next((name for name in MEANINGS if name and api.startswith(name)), '')
+    meaning = MEANINGS[family].get(code) or MEANINGS[''].get(code)
+    return DSMError(f'DSM error {code}' + (f': {meaning}' if meaning else ''), code)
+
+
+class PinnedContext(ssl.SSLContext):
+    """Accept exactly one certificate. The NAS certificate is self-signed and has no IP address in it."""
+
+    def __new__(cls, fingerprint):
+        self = super().__new__(cls, ssl.PROTOCOL_TLS_CLIENT)
+        self.check_hostname = False
+        self.verify_mode = ssl.CERT_NONE
+        return self
+
+    def __init__(self, fingerprint):
+        self.fingerprint = fingerprint.replace(':', '').lower()
+        if len(self.fingerprint) != 64:
+            raise ValueError('SYNOLOGY_CERT_SHA256 must be a SHA-256 fingerprint')
+
+    def wrap_socket(self, *args, **kwargs):
+        wrapped = super().wrap_socket(*args, **kwargs)
+        found = hashlib.sha256(wrapped.getpeercert(True) or b'').hexdigest()
+        if not hmac.compare_digest(found, self.fingerprint):
+            wrapped.close()
+            raise ssl.SSLCertVerificationError('The NAS certificate does not match SYNOLOGY_CERT_SHA256')
+        return wrapped
 
 
 class Client:
@@ -21,8 +80,9 @@ class Client:
         self.sid = None
         self.timeout = float(os.getenv('SYNOLOGY_TIMEOUT', '30'))
         ca = os.getenv('SYNOLOGY_CA_FILE') or None
-        self.context = ssl.create_default_context(cafile=ca)
-        if os.getenv('SYNOLOGY_INSECURE_TLS', '').lower() in ('true', '1'):
+        pin = os.getenv('SYNOLOGY_CERT_SHA256', '')
+        self.context = PinnedContext(pin) if pin else ssl.create_default_context(cafile=ca)
+        if not pin and os.getenv('SYNOLOGY_INSECURE_TLS', '').lower() in ('true', '1'):
             self.context = ssl._create_unverified_context()
 
     def _request(self, path, fields, file=None, binary=False):
@@ -47,24 +107,24 @@ class Client:
         try:
             with urllib.request.urlopen(request, context=self.context, timeout=self.timeout) as response:
                 payload = response.read(8 * 1024 * 1024 + 1) if binary else response.read()
+            METRICS.dependency('dsm', True)
         except urllib.error.HTTPError as exc:
+            METRICS.dependency('dsm', exc.code < 500)
             raise DSMError(f'DSM HTTP error {exc.code}') from None
-        except urllib.error.URLError as exc:
-            raise DSMError(f'DSM connection failed: {type(exc.reason).__name__}') from None
+        except (OSError, http.client.HTTPException) as exc:
+            METRICS.dependency('dsm', False)
+            reason = getattr(exc, 'reason', None) or exc
+            raise DSMError(f'DSM connection failed: {type(reason).__name__}') from None
         if binary:
-            try:
-                error = json.loads(payload)
-            except (ValueError, UnicodeDecodeError):
-                return payload
-            if isinstance(error, dict) and error.get('success') is False:
-                raise DSMError(f'DSM error {(error.get("error") or {}).get("code", "unknown")}')
+            # File Station download mode=open reports errors with HTTP status 404;
+            # a successful body is the file itself, including arbitrary JSON.
             return payload
         try:
             result = json.loads(payload)
         except ValueError:
             raise DSMError('DSM returned invalid JSON') from None
         if not result.get('success'):
-            raise DSMError(f'DSM error {(result.get("error") or {}).get("code", "unknown")}')
+            raise dsm_error(result, str(fields.get('api', '')))
         return result.get('data', {})
 
     def login(self):

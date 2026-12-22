@@ -34,6 +34,23 @@ class ClientTests(unittest.TestCase):
  def test_api_error_does_not_expose_payload(self):
   with patch('urllib.request.urlopen',return_value=Response({'success':False,'error':{'code':401},'secret':'should-not-leak'})):
    with self.assertRaises(DSMError) as err: Client('FileStation').login()
-  self.assertEqual(str(err.exception),'DSM error 401')
+  self.assertEqual(str(err.exception),'DSM error 401: the account is disabled')
+ def test_error_text_depends_on_the_api(self):
+  from client import dsm_error
+  self.assertIn('no such file', str(dsm_error({'error':{'code':408}}, 'SYNO.FileStation.List')))
+  self.assertIn('no permission', str(dsm_error({'error':{'code':105}}, 'SYNO.FileStation.List')))
+  self.assertEqual(str(dsm_error({'error':{'code':9999}}, 'X')), 'DSM error 9999')
+ def test_certificate_pin(self):
+  import hashlib, ssl
+  from types import SimpleNamespace
+  from client import PinnedContext
+  closed=[]
+  wrapped=SimpleNamespace(getpeercert=lambda binary: b'certificate', close=lambda: closed.append(1))
+  with patch.object(ssl.SSLContext, 'wrap_socket', return_value=wrapped):
+   self.assertIs(PinnedContext(hashlib.sha256(b'certificate').hexdigest()).wrap_socket(None), wrapped)
+   self.assertEqual(closed, [])
+   with self.assertRaises(ssl.SSLCertVerificationError): PinnedContext('0'*64).wrap_socket(None)
+   self.assertEqual(closed, [1])
+  with self.assertRaises(ValueError): PinnedContext('short')
 
 if __name__ == '__main__': unittest.main()
