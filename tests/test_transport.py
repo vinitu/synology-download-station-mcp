@@ -19,4 +19,13 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code,200, response.text)
                     self.assertEqual(response.json()['result']['serverInfo']['name'],'synology-download-station')
 
+    async def test_each_caller_has_its_own_token(self):
+        app=server.server.app(server.tokens)
+        with patch.dict(os.environ, {'MCP_BEARER_TOKEN':'first-caller','MCP_ADDITIONAL_BEARER_TOKEN':'second-caller'}):
+            async with app.router.lifespan_context(app):
+                async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app),base_url='http://testserver') as client:
+                    for token, status in (('first-caller',200),('second-caller',200),('other',401),('',401)):
+                        response=await client.post('/mcp',headers={'authorization':'Bearer '+token,'accept':'application/json, text/event-stream'},json={'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'test','version':'1'}}})
+                        self.assertEqual(response.status_code,status)
+
 if __name__ == '__main__': unittest.main()

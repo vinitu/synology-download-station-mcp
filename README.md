@@ -12,7 +12,7 @@ A small MCP server for Synology DSM Download Station. It serves Streamable HTTP 
 
 ## Configuration
 
-Set `SYNOLOGY_BASE_URL`, `SYNOLOGY_USERNAME`, `SYNOLOGY_PASSWORD`. Set `SYNOLOGY_CA_FILE` to a trusted PEM certificate when DSM uses a private CA. Set `SYNOLOGY_CERT_SHA256` to the SHA-256 fingerprint of a self-signed DSM certificate to accept exactly that certificate; update it when DSM gets a new one. `SYNOLOGY_INSECURE_TLS=true` accepts a self-signed certificate without verifying its identity. `MCP_BEARER_TOKEN` is required. `TORRENTS_MCP_URL` is the fixed Torrents MCP endpoint and `TORRENTS_MCP_TOKEN` is its bearer token; both are server configuration, not tool arguments. `SYNOLOGY_TIMEOUT` defaults to 30 seconds; `PORT` defaults to 8000. Store credentials in a secret manager, not git.
+Set `SYNOLOGY_BASE_URL`, `SYNOLOGY_USERNAME`, `SYNOLOGY_PASSWORD`. Set `SYNOLOGY_CA_FILE` to a trusted PEM certificate when DSM uses a private CA. Set `SYNOLOGY_CERT_SHA256` to the SHA-256 fingerprint of a self-signed DSM certificate to accept exactly that certificate; update it when DSM gets a new one. `SYNOLOGY_INSECURE_TLS=true` accepts a self-signed certificate without verifying its identity. `MCP_BEARER_TOKEN` is required. `MCP_ADDITIONAL_BEARER_TOKEN` is an optional second caller with the same rights, so that each client keeps its own token. `TORRENTS_MCP_URL` is the fixed Torrents MCP endpoint and `TORRENTS_MCP_TOKEN` is its bearer token; both are server configuration, not tool arguments. `SYNOLOGY_TIMEOUT` defaults to 30 seconds; `PORT` defaults to 8000. Store credentials in a secret manager, not git.
 
 ```sh
 python -m pip install -r requirements.txt
