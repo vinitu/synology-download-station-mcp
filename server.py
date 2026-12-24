@@ -12,7 +12,7 @@ from mcp_runtime import Server, env_tokens, serve
 from public_fetch import fetch_public
 
 server = Server('synology-download-station')
-tokens = env_tokens('MCP_BEARER_TOKEN')
+tokens = env_tokens('MCP_BEARER_TOKEN', 'MCP_ADDITIONAL_BEARER_TOKEN')
 MAX_TORRENT = 8 * 1024 * 1024
 
 
